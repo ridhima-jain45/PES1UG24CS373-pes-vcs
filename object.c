@@ -94,35 +94,103 @@ int object_exists(const ObjectID *id) {
 //
 // Returns 0 on success, -1 on error.
 int object_write(ObjectType type, const void *data, size_t len, ObjectID *id_out) {
-    // TODO: Implement
-    (void)type; (void)data; (void)len; (void)id_out;
-    return -1;
-}
+    // Step 1: Build header
+    const char *type_str = (type == OBJ_BLOB) ? "blob" :
+                           (type == OBJ_TREE) ? "tree" : "commit";
+    char header[64];
+    int hlen = snprintf(header, sizeof(header), "%s %zu", type_str, len) + 1;
+    // +1 includes the null byte as part of header
 
-// Read an object from the store.
-//
-// Steps:
-//   1. Build the file path from the hash using object_path()
-//   2. Open and read the entire file
-//   3. Parse the header to extract the type string and size
-//   4. Verify integrity: recompute the SHA-256 of the file contents
-//      and compare to the expected hash (from *id). Return -1 if mismatch.
-//   5. Set *type_out to the parsed ObjectType
-//   6. Allocate a buffer, copy the data portion (after the \0), set *data_out and *len_out
-//
-// HINTS - Useful syscalls and functions for this phase:
-//   - object_path        : getting the target file path
-//   - fopen, fread, fseek: reading the file into memory
-//   - memchr             : safely finding the '\0' separating header and data
-//   - strncmp            : parsing the type string ("blob", "tree", "commit")
-//   - compute_hash       : re-hashing the read data for integrity verification
-//   - memcmp             : comparing the computed hash against the requested hash
-//   - malloc, memcpy     : allocating and returning the extracted data
-//
-// The caller is responsible for calling free(*data_out).
-// Returns 0 on success, -1 on error (file not found, corrupt, etc.).
+    // Step 2: Combine header + data into full object
+    size_t total = hlen + len;
+    uint8_t *full = malloc(total);
+    if (!full) return -1;
+    memcpy(full, header, hlen);
+    if (data && len > 0) memcpy(full + hlen, data, len);
+    // Step 3: Compute SHA-256 of full object
+    compute_hash(full, total, id_out);
+
+    // Step 4: Check deduplication
+    if (object_exists(id_out)) {
+        free(full);
+        return 0;
+    }
+
+    // Step 5: Create shard directory .pes/objects/XX/
+    char hex[HASH_HEX_SIZE + 1];
+    hash_to_hex(id_out, hex);
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s/%.2s", OBJECTS_DIR, hex);
+    mkdir(dir, 0755);
+
+    // Step 6: Write to temp file
+    char path[512], tmp[520];
+    object_path(id_out, path, sizeof(path));
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+
+    int fd = open(tmp, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (fd < 0) { free(full); return -1; }
+    write(fd, full, total);
+
+    // Step 7: fsync temp file
+    fsync(fd);
+    close(fd);
+    free(full);
+
+    // Step 8: Atomic rename
+    if (rename(tmp, path) != 0) return -1;
+
+    // Step 9: fsync the shard directory
+    int dfd = open(dir, O_RDONLY);
+    if (dfd >= 0) { fsync(dfd); close(dfd); }
+
+    return 0;
+}
 int object_read(const ObjectID *id, ObjectType *type_out, void **data_out, size_t *len_out) {
-    // TODO: Implement
-    (void)id; (void)type_out; (void)data_out; (void)len_out;
-    return -1;
+    // Step 1: Build path
+    char path[512];
+    object_path(id, path, sizeof(path));
+
+    // Step 2: Read entire file
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END);
+    size_t fsize = ftell(f);
+    rewind(f);
+    uint8_t *full = malloc(fsize);
+    if (!full) { fclose(f); return -1; }
+    fread(full, 1, fsize, f);
+    fclose(f);
+
+    // Step 3: Verify integrity — recompute hash and compare to filename
+    ObjectID computed;
+    compute_hash(full, fsize, &computed);
+    if (memcmp(computed.hash, id->hash, HASH_SIZE) != 0) {
+        free(full);
+        return -1; // corrupted
+    }
+
+    // Step 4: Parse header — find the \0 separating header from data
+    uint8_t *null_pos = memchr(full, '\0', fsize);
+    if (!null_pos) { free(full); return -1; }
+
+    char type_str[16];
+    size_t data_size;
+    sscanf((char *)full, "%15s %zu", type_str, &data_size);
+
+    // Step 5: Set type
+    if      (strcmp(type_str, "blob")   == 0) *type_out = OBJ_BLOB;
+    else if (strcmp(type_str, "tree")   == 0) *type_out = OBJ_TREE;
+    else if (strcmp(type_str, "commit") == 0) *type_out = OBJ_COMMIT;
+    else { free(full); return -1; }
+
+    // Step 6: Copy data portion (everything after the \0)
+    size_t header_len = (null_pos - full) + 1;
+    *data_out = malloc(data_size);
+    if (!*data_out) { free(full); return -1; }
+    memcpy(*data_out, full + header_len, data_size);
+    *len_out = data_size;
+
+    free(full);
+    return 0;
 }
